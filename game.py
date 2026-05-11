@@ -2,61 +2,110 @@ from card import Deck
 from player import Player
 from ai_player import AIPlayer
 from hand_evaluator import HandEvaluator
+from save_manager import save_game, load_game, delete_save
 from constants import (
     SMALL_BLIND, BIG_BLIND, INITIAL_CHIPS, MIN_RAISE,
     STAGE_PREFLOP, STAGE_FLOP, STAGE_TURN, STAGE_RIVER, STAGE_SHOWDOWN,
-    STAGE_NAMES
+    STAGE_NAMES, HUMAN_PLAYER_INDEX
 )
 
 class Game:
-    def __init__(self):
+    def __init__(self, num_players=4, load_from_save=False):
+        self.num_players = num_players
         self.deck = None
         self.community_cards = []
-        self.player = Player("玩家", is_ai=False, chips=INITIAL_CHIPS)
-        self.ai_player = Player("AI机器人", is_ai=True, chips=INITIAL_CHIPS)
-        self.ai = AIPlayer(self.ai_player)
+        
+        self.players = []
+        self.ai_controllers = {}
+        
+        saved_data = None
+        if load_from_save:
+            saved_data = load_game()
+        
+        human_chips = INITIAL_CHIPS
+        ai_chips_dict = {}
+        
+        if saved_data and saved_data.get('num_players') == num_players:
+            human_chips = saved_data.get('human_player_chips', INITIAL_CHIPS)
+            ai_chips_dict = saved_data.get('ai_players', {})
+        
+        for i in range(num_players):
+            if i == HUMAN_PLAYER_INDEX:
+                player = Player("玩家", is_ai=False, chips=human_chips)
+            else:
+                chips = ai_chips_dict.get(str(i), INITIAL_CHIPS)
+                player = Player(f"AI-{i}", is_ai=True, chips=chips)
+                self.ai_controllers[i] = AIPlayer(player)
+            self.players.append(player)
         
         self.pot = 0
+        self.side_pots = []
         self.current_bet = 0
         self.current_stage = STAGE_PREFLOP
         self.current_turn = 0
-        self.players = [self.player, self.ai_player]
+        
         self.small_blind_idx = 0
         self.big_blind_idx = 1
+        self.dealer_idx = num_players - 1
         
-        self.game_state = 'waiting'
-        self.message = "点击开始新对局"
+        self.game_state = 'select_players'
+        self.message = "请选择游戏人数"
         self.result_message = ""
-        self.winner = None
+        self.winners = []
         self.win_amount = 0
         self.showdown_results = None
+        self.pot_details = ""
         
         self.waiting_for_player = True
         self.ai_thinking_time = 0
-        self.ai_action = None
-        self.raise_input = 0
-        self.show_raise_dialog = False
         self.game_over = False
-        self.needs_reset = False
+
+    def set_player_count(self, count):
+        self.__init__(num_players=count, load_from_save=True)
+        self.game_state = 'waiting'
+        self.message = "点击开始新对局"
+
+    def save_current_state(self):
+        ai_chips = {}
+        for i, p in enumerate(self.players):
+            if p.is_ai:
+                ai_chips[str(i)] = p.chips
+        
+        human_chips = self.players[HUMAN_PLAYER_INDEX].chips
+        save_game(self.num_players, human_chips, ai_chips)
 
     def start_new_round(self):
         self.deck = Deck()
         self.community_cards = []
         self.pot = 0
+        self.side_pots = []
         self.current_bet = 0
         self.current_stage = STAGE_PREFLOP
         self.result_message = ""
-        self.winner = None
+        self.winners = []
         self.win_amount = 0
         self.showdown_results = None
+        self.pot_details = ""
         self.game_over = False
-        self.needs_reset = False
-        self.show_raise_dialog = False
         
         for p in self.players:
             p.clear_cards()
         
-        self.small_blind_idx, self.big_blind_idx = self.big_blind_idx, self.small_blind_idx
+        active_indices = [i for i, p in enumerate(self.players) if p.chips > 0]
+        if len(active_indices) <= 1:
+            self.message = "筹码不足的玩家已淘汰，请重置游戏"
+            self.game_over = True
+            return
+        
+        self._rotate_dealer()
+        
+        self.small_blind_idx = (self.dealer_idx + 1) % self.num_players
+        while self.players[self.small_blind_idx].chips == 0:
+            self.small_blind_idx = (self.small_blind_idx + 1) % self.num_players
+        
+        self.big_blind_idx = (self.small_blind_idx + 1) % self.num_players
+        while self.players[self.big_blind_idx].chips == 0:
+            self.big_blind_idx = (self.big_blind_idx + 1) % self.num_players
         
         sb_player = self.players[self.small_blind_idx]
         bb_player = self.players[self.big_blind_idx]
@@ -71,28 +120,39 @@ class Game:
         self.current_bet = BIG_BLIND
         
         for _ in range(2):
-            self.player.receive_card(self.deck.draw_card())
-            self.ai_player.receive_card(self.deck.draw_card())
+            for p in self.players:
+                if p.chips > 0 or p.all_in:
+                    p.receive_card(self.deck.draw_card())
         
-        self.current_turn = self.small_blind_idx
-        
-        if self.small_blind_idx == 1:
-            self.current_turn = 0
-        
-        if self.players[self.current_turn].current_bet == self.current_bet:
-            self.current_turn = 1 if self.current_turn == 0 else 0
-        
-        for p in self.players:
-            if p.chips == 0:
-                p.all_in = True
+        self.current_turn = (self.big_blind_idx + 1) % self.num_players
+        turns_checked = 0
+        while turns_checked < self.num_players:
+            p = self.players[self.current_turn]
+            if p.chips > 0:
+                break
+            self.current_turn = (self.current_turn + 1) % self.num_players
+            turns_checked += 1
         
         self.game_state = 'playing'
         self.message = f"{STAGE_NAMES[self.current_stage]} - 等待{self.players[self.current_turn].name}行动"
         self.update_waiting_status()
 
+    def _rotate_dealer(self):
+        self.dealer_idx = (self.dealer_idx + 1) % self.num_players
+        attempts = 0
+        while self.players[self.dealer_idx].chips == 0 and attempts < self.num_players:
+            self.dealer_idx = (self.dealer_idx + 1) % self.num_players
+            attempts += 1
+
+    def _count_active(self):
+        return sum(1 for p in self.players if p.chips > 0)
+
+    def _count_not_folded(self):
+        return sum(1 for p in self.players if not p.folded and (p.chips > 0 or p.all_in))
+
     def advance_stage(self):
         for p in self.players:
-            if p.is_active():
+            if p.chips > 0 and not p.folded:
                 p.current_bet = 0
                 p.has_acted = False
         
@@ -118,38 +178,54 @@ class Game:
             self.showdown()
             return
         
-        self.current_turn = self.small_blind_idx
-        active = [i for i, p in enumerate(self.players) if p.is_active()]
-        if active:
-            self.current_turn = active[0]
+        self.current_turn = (self.dealer_idx + 1) % self.num_players
+        turns_checked = 0
+        while turns_checked < self.num_players:
+            p = self.players[self.current_turn]
+            if p.chips > 0 and not p.folded:
+                break
+            self.current_turn = (self.current_turn + 1) % self.num_players
+            turns_checked += 1
         
         self.message = f"{STAGE_NAMES[self.current_stage]} - 等待{self.players[self.current_turn].name}行动"
         self.update_waiting_status()
 
     def can_end_betting_round(self):
-        active_players = [p for p in self.players if p.is_active()]
+        active_with_chips = [p for p in self.players if p.chips > 0 and not p.folded]
         
-        if len(active_players) <= 1:
+        if len(active_with_chips) <= 0:
             return True
         
-        all_bets_equal = all(p.current_bet == self.current_bet for p in active_players)
-        all_acted = all(p.has_acted for p in active_players)
+        all_bets_equal = all(p.current_bet == self.current_bet for p in active_with_chips)
+        all_acted = all(p.has_acted for p in active_with_chips)
         
         return all_bets_equal and all_acted
 
     def next_turn(self):
         if self.can_end_betting_round():
-            active = [p for p in self.players if not p.folded]
+            active = [p for p in self.players if not p.folded and (p.chips > 0 or p.all_in)]
             if len(active) == 1:
                 self.fold_win(active[0])
             else:
                 self.advance_stage()
             return
         
-        self.current_turn = (self.current_turn + 1) % 2
+        self.current_turn = (self.current_turn + 1) % self.num_players
         
-        if self.players[self.current_turn].folded or self.players[self.current_turn].all_in:
-            self.next_turn()
+        turns_checked = 0
+        while turns_checked < self.num_players:
+            p = self.players[self.current_turn]
+            if not p.folded and p.chips > 0:
+                break
+            self.current_turn = (self.current_turn + 1) % self.num_players
+            turns_checked += 1
+        
+        if turns_checked >= self.num_players:
+            active = [p for p in self.players if not p.folded and (p.chips > 0 or p.all_in)]
+            if len(active) == 1:
+                self.fold_win(active[0])
+            else:
+                self.advance_stage()
             return
         
         self.message = f"{STAGE_NAMES[self.current_stage]} - 等待{self.players[self.current_turn].name}行动"
@@ -163,10 +239,11 @@ class Game:
         if self.game_state != 'playing' or self.players[self.current_turn].is_ai:
             return
         
-        self.players[self.current_turn].fold()
-        self.message = "玩家弃牌"
+        p = self.players[self.current_turn]
+        p.fold()
+        self.message = f"{p.name} 弃牌"
         
-        active = [p for p in self.players if not p.folded]
+        active = [pl for pl in self.players if not pl.folded and (pl.chips > 0 or pl.all_in)]
         if len(active) == 1:
             self.fold_win(active[0])
         else:
@@ -181,7 +258,7 @@ class Game:
             return
         
         current_p.check()
-        self.message = "玩家过牌"
+        self.message = f"{current_p.name} 过牌"
         self.next_turn()
 
     def player_call(self):
@@ -196,7 +273,11 @@ class Game:
         
         actual = current_p.bet(call_amount)
         self.pot += actual
-        self.message = f"玩家跟注 {actual}"
+        
+        if current_p.all_in:
+            self.message = f"{current_p.name} ALL IN ({actual})"
+        else:
+            self.message = f"{current_p.name} 跟注 {actual}"
         self.next_turn()
 
     def player_raise(self, amount):
@@ -218,7 +299,10 @@ class Game:
         self.pot += actual
         self.current_bet = current_p.current_bet
         
-        self.message = f"玩家加注 {amount}"
+        if current_p.all_in:
+            self.message = f"{current_p.name} ALL IN ({actual})"
+        else:
+            self.message = f"{current_p.name} 加注 {amount}"
         
         for p in self.players:
             if p != current_p and not p.folded:
@@ -230,121 +314,234 @@ class Game:
         if self.game_state != 'playing' or not self.players[self.current_turn].is_ai:
             return
         
-        action, amount = self.ai.decide(
+        ai_idx = self.current_turn
+        ai = self.ai_controllers[ai_idx]
+        ai_p = self.players[ai_idx]
+        
+        action, amount = ai.decide(
             self.community_cards, 
             self.current_bet, 
             self.pot,
-            MIN_RAISE
+            MIN_RAISE,
+            num_players=self.num_players
         )
         
         if action == 'fold':
-            self.ai_player.fold()
-            self.message = "AI 弃牌"
-            active = [p for p in self.players if not p.folded]
+            ai_p.fold()
+            self.message = f"{ai_p.name} 弃牌"
+            active = [pl for pl in self.players if not pl.folded and (pl.chips > 0 or pl.all_in)]
             if len(active) == 1:
                 self.fold_win(active[0])
             else:
                 self.next_turn()
         
         elif action == 'check':
-            self.ai_player.check()
-            self.message = "AI 过牌"
+            ai_p.check()
+            self.message = f"{ai_p.name} 过牌"
             self.next_turn()
         
         elif action == 'call':
-            call_amount = self.ai_player.get_call_amount(self.current_bet)
+            call_amount = ai_p.get_call_amount(self.current_bet)
             if call_amount > 0:
-                actual = self.ai_player.bet(call_amount)
+                actual = ai_p.bet(call_amount)
                 self.pot += actual
-                self.message = f"AI 跟注 {actual}"
+                if ai_p.all_in:
+                    self.message = f"{ai_p.name} ALL IN ({actual})"
+                else:
+                    self.message = f"{ai_p.name} 跟注 {actual}"
+            else:
+                ai_p.check()
+                self.message = f"{ai_p.name} 过牌"
             self.next_turn()
         
         elif action == 'raise':
-            call_amount = self.ai_player.get_call_amount(self.current_bet)
+            call_amount = ai_p.get_call_amount(self.current_bet)
             total_needed = call_amount + amount
             
-            if total_needed > self.ai_player.chips:
-                amount = self.ai_player.chips - call_amount
+            if total_needed > ai_p.chips:
+                amount = ai_p.chips - call_amount
                 if amount < 0:
                     amount = 0
-                total_needed = self.ai_player.chips
+                total_needed = ai_p.chips
             
-            actual = self.ai_player.bet(total_needed)
-            self.pot += actual
-            self.current_bet = self.ai_player.current_bet
-            
-            self.message = f"AI 加注 {amount}"
-            
-            for p in self.players:
-                if p != self.ai_player and not p.folded:
-                    p.has_acted = False
+            if amount >= MIN_RAISE or total_needed == ai_p.chips:
+                actual = ai_p.bet(total_needed)
+                self.pot += actual
+                self.current_bet = ai_p.current_bet
+                
+                if ai_p.all_in:
+                    self.message = f"{ai_p.name} ALL IN ({actual})"
+                else:
+                    self.message = f"{ai_p.name} 加注 {amount}"
+                
+                for p in self.players:
+                    if p != ai_p and not p.folded:
+                        p.has_acted = False
+            else:
+                if call_amount > 0:
+                    actual = ai_p.bet(call_amount)
+                    self.pot += actual
+                    self.message = f"{ai_p.name} 跟注 {actual}"
+                else:
+                    ai_p.check()
+                    self.message = f"{ai_p.name} 过牌"
             
             self.next_turn()
 
     def fold_win(self, winner):
         winner.chips += self.pot
-        self.winner = winner
+        self.winners = [winner]
         self.win_amount = self.pot
         self.result_message = f"{winner.name} 赢走底池 {self.pot} 筹码"
         self.message = self.result_message
+        self.pot_details = f"总底池: {self.pot}"
         self.game_state = 'showdown'
         self.game_over = True
+        self.save_current_state()
+
+    def _calculate_side_pots(self):
+        all_in_players = []
+        for idx, p in enumerate(self.players):
+            if not p.folded and p.all_in:
+                all_in_players.append((idx, p.current_bet, p))
+        
+        all_in_players.sort(key=lambda x: x[1])
+        
+        side_pots = []
+        prev_limit = 0
+        
+        for idx, limit, player in all_in_players:
+            eligible = []
+            for p_idx, p in enumerate(self.players):
+                if not p.folded and p.current_bet >= limit:
+                    eligible.append(p)
+            
+            if len(eligible) > 1:
+                contribution = limit - prev_limit
+                pot_size = contribution * len(eligible)
+                side_pots.append({
+                    'amount': pot_size,
+                    'limit': limit,
+                    'eligible': eligible
+                })
+            prev_limit = limit
+        
+        main_eligible = []
+        for p in self.players:
+            if not p.folded and not p.all_in:
+                main_eligible.append(p)
+        
+        if len(main_eligible) >= 1:
+            remaining_pot = self.pot - sum(sp['amount'] for sp in side_pots)
+            if remaining_pot > 0:
+                side_pots.append({
+                    'amount': remaining_pot,
+                    'limit': float('inf'),
+                    'eligible': main_eligible + [p for p in self.players if not p.folded and p.all_in]
+                })
+        
+        return side_pots
 
     def showdown(self):
         self.current_stage = STAGE_SHOWDOWN
         
-        player_all_cards = self.player.hole_cards + self.community_cards
-        ai_all_cards = self.ai_player.hole_cards + self.community_cards
+        showdown_players = []
+        results = []
         
-        player_hand = HandEvaluator.evaluate(player_all_cards)
-        ai_hand = HandEvaluator.evaluate(ai_all_cards)
+        for idx, p in enumerate(self.players):
+            if not p.folded and (p.chips > 0 or p.all_in):
+                all_cards = p.hole_cards + self.community_cards
+                hand = HandEvaluator.evaluate(all_cards)
+                p.hand_rank = hand[0]
+                p.hand_name = HandEvaluator.get_hand_name(hand[0])
+                results.append((hand, idx, p))
+                showdown_players.append(p)
         
-        self.player.hand_rank = player_hand[0]
-        self.ai_player.hand_rank = ai_hand[0]
-        self.player.hand_name = HandEvaluator.get_hand_name(player_hand[0])
-        self.ai_player.hand_name = HandEvaluator.get_hand_name(ai_hand[0])
+        side_pots = self._calculate_side_pots()
+        total_won = {}
+        pot_details_list = []
         
-        comparison = HandEvaluator.compare_hands(player_hand, ai_hand)
+        for sp in reversed(side_pots):
+            pot_results = []
+            for hand, idx, p in results:
+                if p in sp['eligible']:
+                    pot_results.append((hand, idx, p))
+            
+            if not pot_results:
+                continue
+            
+            pot_results.sort(key=lambda x: (x[0][0], x[0][1], x[0][2]), reverse=True)
+            best_hand = pot_results[0][0]
+            
+            pot_winners = []
+            for hand, idx, p in pot_results:
+                if HandEvaluator.compare_hands(hand, best_hand) == 0:
+                    pot_winners.append(p)
+                else:
+                    break
+            
+            if pot_winners:
+                share = sp['amount'] // len(pot_winners)
+                remainder = sp['amount'] - share * len(pot_winners)
+                for i, w in enumerate(pot_winners):
+                    win_amt = share + (1 if i < remainder else 0)
+                    w.chips += win_amt
+                    total_won[w] = total_won.get(w, 0) + win_amt
+                
+                winner_names = "、".join([w.name for w in pot_winners])
+                pot_details_list.append(f"边池({sp['amount']}): {winner_names} 赢得")
         
-        if comparison > 0:
-            self.winner = self.player
-            self.player.chips += self.pot
-            self.win_amount = self.pot
-            result = f"玩家获胜！牌型：{self.player.hand_name}"
-        elif comparison < 0:
-            self.winner = self.ai_player
-            self.ai_player.chips += self.pot
-            self.win_amount = self.pot
-            result = f"AI 获胜！牌型：{self.ai_player.hand_name}"
+        self.winners = list(total_won.keys())
+        
+        if self.winners:
+            if len(self.winners) == 1:
+                winner = self.winners[0]
+                self.win_amount = total_won[winner]
+                result = f"{winner.name} 获胜！牌型：{winner.hand_name}，共赢得 {total_won[winner]} 筹码"
+            else:
+                self.win_amount = max(total_won.values())
+                winner_names = "、".join([w.name for w in self.winners])
+                result = f"{winner_names} 分获各边池"
         else:
-            half_pot = self.pot // 2
-            self.player.chips += half_pot
-            self.ai_player.chips += self.pot - half_pot
-            self.winner = None
-            self.win_amount = half_pot
-            result = f"平局！平分底池，各得 {half_pot} 筹码"
+            result = "无人获胜"
+        
+        hand_details = []
+        for p in showdown_players:
+            hand_details.append(f"{p.name}: {p.hand_name}")
+        
+        self.pot_details = f"总底池: {self.pot}"
+        if pot_details_list:
+            self.pot_details += " | " + " | ".join(pot_details_list)
         
         self.showdown_results = {
-            'player_hand': self.player.hand_name,
-            'ai_hand': self.ai_player.hand_name,
+            'hands': hand_details,
             'result': result,
-            'pot': self.pot
+            'pot': self.pot,
+            'pot_details': self.pot_details
         }
         
         self.result_message = result
         self.message = result
         self.game_state = 'showdown'
         self.game_over = True
+        self.save_current_state()
 
     def update(self):
         if self.game_state == 'playing' and not self.waiting_for_player:
             if self.ai_thinking_time <= 0:
-                self.ai_thinking_time = 90
+                self.ai_thinking_time = 60
             else:
                 self.ai_thinking_time -= 1
                 if self.ai_thinking_time <= 0:
                     self.execute_ai_action()
                     self.ai_thinking_time = 0
 
+    def leave_and_save(self):
+        self.save_current_state()
+        return True
+
     def reset_game(self):
-        self.__init__()
+        delete_save()
+        self.__init__(num_players=self.num_players, load_from_save=False)
+        self.game_state = 'waiting'
+        self.message = "游戏已重置，所有玩家筹码恢复为初始值"
