@@ -400,45 +400,41 @@ class Game:
         self.save_current_state()
 
     def _calculate_side_pots(self):
-        all_in_players = []
+        showdown_players = []
         for idx, p in enumerate(self.players):
-            if not p.folded and p.all_in:
-                all_in_players.append((idx, p.current_bet, p))
+            if not p.folded and (p.chips > 0 or p.all_in):
+                showdown_players.append(p)
         
-        all_in_players.sort(key=lambda x: x[1])
+        if len(showdown_players) <= 1:
+            return []
+        
+        bets = sorted(set([p.current_bet for p in showdown_players]))
         
         side_pots = []
-        prev_limit = 0
+        total_calculated = 0
         
-        for idx, limit, player in all_in_players:
-            eligible = []
-            for p_idx, p in enumerate(self.players):
-                if not p.folded and p.current_bet >= limit:
-                    eligible.append(p)
+        for i, bet_level in enumerate(bets):
+            prev_level = bets[i-1] if i > 0 else 0
+            contribution = bet_level - prev_level
             
-            if len(eligible) > 1:
-                contribution = limit - prev_limit
+            eligible = [p for p in showdown_players if p.current_bet >= bet_level]
+            
+            if eligible and contribution > 0:
                 pot_size = contribution * len(eligible)
+                total_calculated += pot_size
                 side_pots.append({
                     'amount': pot_size,
-                    'limit': limit,
+                    'limit': bet_level,
                     'eligible': eligible
                 })
-            prev_limit = limit
         
-        main_eligible = []
-        for p in self.players:
-            if not p.folded and not p.all_in:
-                main_eligible.append(p)
-        
-        if len(main_eligible) >= 1:
-            remaining_pot = self.pot - sum(sp['amount'] for sp in side_pots)
-            if remaining_pot > 0:
-                side_pots.append({
-                    'amount': remaining_pot,
-                    'limit': float('inf'),
-                    'eligible': main_eligible + [p for p in self.players if not p.folded and p.all_in]
-                })
+        if total_calculated < self.pot:
+            remaining = self.pot - total_calculated
+            side_pots.append({
+                'amount': remaining,
+                'limit': float('inf'),
+                'eligible': showdown_players
+            })
         
         return side_pots
 
@@ -446,7 +442,7 @@ class Game:
         self.current_stage = STAGE_SHOWDOWN
         
         showdown_players = []
-        results = []
+        player_hands = {}
         
         for idx, p in enumerate(self.players):
             if not p.folded and (p.chips > 0 or p.all_in):
@@ -454,31 +450,36 @@ class Game:
                 hand = HandEvaluator.evaluate(all_cards)
                 p.hand_rank = hand[0]
                 p.hand_name = HandEvaluator.get_hand_name(hand[0])
-                results.append((hand, idx, p))
+                player_hands[p] = hand
                 showdown_players.append(p)
         
         side_pots = self._calculate_side_pots()
         total_won = {}
         pot_details_list = []
         
+        if not side_pots:
+            side_pots = [{
+                'amount': self.pot,
+                'limit': float('inf'),
+                'eligible': showdown_players
+            }]
+        
         for sp in reversed(side_pots):
-            pot_results = []
-            for hand, idx, p in results:
-                if p in sp['eligible']:
-                    pot_results.append((hand, idx, p))
-            
-            if not pot_results:
+            eligible = sp['eligible']
+            if not eligible:
                 continue
             
-            pot_results.sort(key=lambda x: (x[0][0], x[0][1], x[0][2]), reverse=True)
-            best_hand = pot_results[0][0]
+            eligible_hands = [(player_hands[p], p) for p in eligible if p in player_hands]
+            if not eligible_hands:
+                continue
+            
+            eligible_hands.sort(key=lambda x: (x[0][0], x[0][1], x[0][2]), reverse=True)
+            best_hand = eligible_hands[0][0]
             
             pot_winners = []
-            for hand, idx, p in pot_results:
+            for hand, p in eligible_hands:
                 if HandEvaluator.compare_hands(hand, best_hand) == 0:
                     pot_winners.append(p)
-                else:
-                    break
             
             if pot_winners:
                 share = sp['amount'] // len(pot_winners)
@@ -489,25 +490,26 @@ class Game:
                     total_won[w] = total_won.get(w, 0) + win_amt
                 
                 winner_names = "、".join([w.name for w in pot_winners])
-                pot_details_list.append(f"边池({sp['amount']}): {winner_names} 赢得")
+                if len(side_pots) > 1:
+                    pot_details_list.append(f"边池({sp['amount']}): {winner_names}")
         
         self.winners = list(total_won.keys())
-        
-        if self.winners:
-            if len(self.winners) == 1:
-                winner = self.winners[0]
-                self.win_amount = total_won[winner]
-                result = f"{winner.name} 获胜！牌型：{winner.hand_name}，共赢得 {total_won[winner]} 筹码"
-            else:
-                self.win_amount = max(total_won.values())
-                winner_names = "、".join([w.name for w in self.winners])
-                result = f"{winner_names} 分获各边池"
-        else:
-            result = "无人获胜"
         
         hand_details = []
         for p in showdown_players:
             hand_details.append(f"{p.name}: {p.hand_name}")
+        
+        if self.winners:
+            if len(self.winners) == 1:
+                winner = self.winners[0]
+                self.win_amount = total_won.get(winner, 0)
+                result = f"{winner.name} 获胜！牌型：{winner.hand_name}，赢得 {self.win_amount} 筹码"
+            else:
+                winner_names = "、".join([w.name for w in self.winners])
+                win_amounts = [f"{w.name}={total_won.get(w, 0)}" for w in self.winners]
+                result = f"{winner_names} 平分底池。"
+        else:
+            result = "无人获胜"
         
         self.pot_details = f"总底池: {self.pot}"
         if pot_details_list:
