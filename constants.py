@@ -44,10 +44,10 @@ HAND_NAMES = {
     0: "高牌"
 }
 
-SUITS = ['♠', '♥', '♦', '♣']
+SUITS = ['黑桃', '红桃', '梅花', '方块']
 RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
 
-SUIT_SYMBOLS = {'♠': 0, '♥': 1, '♦': 2, '♣': 3}
+SUIT_SYMBOLS = {'黑桃': 0, '红桃': 1, '梅花': 2, '方块': 3}
 RANK_VALUES = {'2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8, '9': 9, '10': 10, 'J': 11, 'Q': 12, 'K': 13, 'A': 14}
 
 STAGE_PREFLOP = 0
@@ -64,8 +64,8 @@ STAGE_NAMES = {
     4: "摊牌阶段"
 }
 
-CARD_WIDTH = 80
-CARD_HEIGHT = 112
+CARD_WIDTH = 95
+CARD_HEIGHT = 135
 
 GAME_STATE_SELECT_PLAYERS = 'select_players'
 GAME_STATE_WAITING = 'waiting'

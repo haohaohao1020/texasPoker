@@ -408,32 +408,40 @@ class Game:
         if len(showdown_players) <= 1:
             return []
         
-        bets = sorted(set([p.current_bet for p in showdown_players]))
+        sorted_players = sorted(showdown_players, key=lambda p: p.current_bet)
         
         side_pots = []
-        total_calculated = 0
+        prev_limit = 0
+        total_pot_from_pots = 0
         
-        for i, bet_level in enumerate(bets):
-            prev_level = bets[i-1] if i > 0 else 0
-            contribution = bet_level - prev_level
+        for i, player in enumerate(sorted_players):
+            bet = player.current_bet
+            if bet <= prev_limit:
+                continue
             
-            eligible = [p for p in showdown_players if p.current_bet >= bet_level]
+            eligible_from_here = sorted_players[i:]
             
-            if eligible and contribution > 0:
-                pot_size = contribution * len(eligible)
-                total_calculated += pot_size
+            contribution = bet - prev_limit
+            num_eligible = len(eligible_from_here)
+            
+            if contribution > 0 and num_eligible > 0:
+                pot_amount = contribution * num_eligible
+                total_pot_from_pots += pot_amount
+                
                 side_pots.append({
-                    'amount': pot_size,
-                    'limit': bet_level,
-                    'eligible': eligible
+                    'amount': pot_amount,
+                    'limit': bet,
+                    'eligible': eligible_from_here[:]
                 })
+            
+            prev_limit = bet
         
-        if total_calculated < self.pot:
-            remaining = self.pot - total_calculated
+        if total_pot_from_pots < self.pot:
+            remaining = self.pot - total_pot_from_pots
             side_pots.append({
                 'amount': remaining,
                 'limit': float('inf'),
-                'eligible': showdown_players
+                'eligible': showdown_players[:]
             })
         
         return side_pots
@@ -515,11 +523,22 @@ class Game:
         if pot_details_list:
             self.pot_details += " | " + " | ".join(pot_details_list)
         
+        showdown_cards = {}
+        for p in showdown_players:
+            showdown_cards[p.name] = {
+                'hole_cards': p.hole_cards,
+                'hand_name': p.hand_name,
+                'player_ref': p
+            }
+        
         self.showdown_results = {
             'hands': hand_details,
             'result': result,
             'pot': self.pot,
-            'pot_details': self.pot_details
+            'pot_details': self.pot_details,
+            'showdown_cards': showdown_cards,
+            'community_cards': self.community_cards,
+            'showdown_players': showdown_players
         }
         
         self.result_message = result
